@@ -18,7 +18,7 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Iterator, List, Optional, Tuple
 from hermes_cli.auth_constants import (
     _decode_jwt_claims, AUTH_LOCK_TIMEOUT_SECONDS, AuthError,
     CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_TOKEN_URL,
@@ -606,6 +606,26 @@ def _import_codex_cli_tokens() -> Optional[dict[str, str]]:
         return None
 
 
+# SHA-256 of singleton refresh tokens the endpoint rejected terminally in this process. Keyed by the
+# token itself, so it needs no profile scope and a re-login (a new token) is never shadowed.
+_TERMINALLY_REJECTED_CODEX_GRANTS: set[str] = set()
+
+
+def _refresh_grant_fingerprint(refresh_token: Any) -> str:
+    return hashlib.sha256(_stripped(refresh_token).encode("utf-8")).hexdigest()
+
+
+def _resolve_rejected_grant(
+        dead_access: str, pool_fallback: Callable[..., Optional[dict[str, Any]]]) -> Optional[dict[str, Any]]:
+    """What a terminal singleton refresh rejection leads to, without re-sending the rejected token:
+    a fresh Codex CLI login, else a healthy pool row; ``None`` when neither exists."""
+    imported = _recover_codex_tokens_from_cli("refresh_token already rejected", observed_access_token=dead_access)
+    if imported:
+        return _codex_runtime_result(_stripped(imported.get("access_token")), source="hermes-auth-store",
+                                     last_refresh=imported.get("last_refresh"))
+    return pool_fallback(exclude_access_token=dead_access)
+
+
 def resolve_codex_runtime_credentials(
     *, force_refresh: bool = False, refresh_if_expiring: bool = True,
     refresh_skew_seconds: int = CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS,
@@ -655,18 +675,32 @@ def resolve_codex_runtime_credentials(
                 str(exc.code or "auth_error"), observed_access_token=observed)
             if imported:
                 data = {"tokens": imported, "last_refresh": imported.get("last_refresh")}
-    if data is None:
-        pool_token, pool_base = _pool_codex_credential()
-        if pool_token and force_refresh and not read_only:
-            # Pool-only setup: a forced refresh must rotate the pool entry, not resend its token.
-            from agent.credential_pool import load_pool
-            refreshed = load_pool("openai-codex").try_refresh_matching(api_key_hint=pool_token)
-            pool_token = refreshed.runtime_api_key if refreshed is not None else ""
-        if pool_token:
-            # Report the host this row routes to, not the ambient default: a pooled gateway key
-            # paired with chatgpt.com leaks to every consumer of this result (#121486).
+    def _pool_fallback(exclude_access_token: str = "") -> Optional[dict[str, Any]]:
+        """The runtime result of a usable pool row, refreshed first when forced or expiring (never when
+        read-only): a forced refresh must rotate the row, not resend its token, and an expiring survivor
+        must not reach the wire expired. Reports the host the row routes to, not the ambient default: a
+        pooled gateway key paired with chatgpt.com leaks to every consumer of this result (#121486).
+        A row whose refresh fails is skipped for the next eligible one, each tried once: stopping at the
+        first left a healthy later login unused while the caller swapped providers."""
+        tried = {exclude_access_token} - {""}
+        while True:
+            pool_token, pool_base = _pool_codex_credential(exclude_access_tokens=tried)
+            if not pool_token:
+                return None
+            if not read_only and (force_refresh or (
+                    refresh_if_expiring and _codex_access_token_is_expiring(pool_token, refresh_skew_seconds))):
+                from agent.credential_pool import load_pool
+                tried.add(pool_token)
+                refreshed = load_pool("openai-codex").try_refresh_matching(api_key_hint=pool_token)
+                if refreshed is None or not refreshed.runtime_api_key:
+                    continue
+                pool_token = refreshed.runtime_api_key
             return _codex_runtime_result(pool_token, source="credential_pool", last_refresh=None,
                                          base_url=_codex_pool_route_base_url(pool_base))
+
+    if data is None:
+        if (pooled := _pool_fallback()) is not None:
+            return pooled
         pool_rate_limit = _codex_pool_rate_limit_status()
         if pool_rate_limit:
             # Before surfacing the persisted cooldown, ask the usage endpoint whether the quota
@@ -678,11 +712,8 @@ def resolve_codex_runtime_credentials(
                 clear_codex_pool_quota_cooldowns(
                     access_token=str(pool_rate_limit.get("access_token") or "").strip() or None,
                 )
-                pool_token, pool_base = _pool_codex_credential()
-                if pool_token:
-                    return _codex_runtime_result(
-                        pool_token, source="credential_pool", last_refresh=None,
-                        base_url=_codex_pool_route_base_url(pool_base))
+                if (pooled := _pool_fallback()) is not None:
+                    return pooled
             reset_at = pool_rate_limit.get("reset_at")
             in_future = isinstance(reset_at, (int, float)) and reset_at > time.time()
             raise _codex_quota_exhausted_error(int(reset_at - time.time()) if in_future else None)
@@ -707,7 +738,33 @@ def resolve_codex_runtime_credentials(
             data = _read_codex_tokens(_lock=False)
             tokens = dict(data["tokens"])
             if _should_refresh(_stripped(tokens.get("access_token"))):
-                tokens = _refresh_codex_auth_tokens(tokens, refresh_timeout_seconds)
+                dead_access = _stripped(tokens.get("access_token"))
+                grant = _refresh_grant_fingerprint(tokens.get("refresh_token"))
+                # This process already saw the endpoint reject this exact refresh token: re-sending it
+                # cannot succeed, so do what a rejection leads to without the POST (Codex CLI adoption,
+                # then a healthy pool row). A new login writes a new refresh token, which misses the
+                # memo; with neither available, retry as before so the rejection still surfaces.
+                if grant in _TERMINALLY_REJECTED_CODEX_GRANTS and (
+                        known := _resolve_rejected_grant(dead_access, _pool_fallback)) is not None:
+                    return known
+                try:
+                    tokens = _refresh_codex_auth_tokens(tokens, refresh_timeout_seconds)
+                except AuthError as exc:
+                    if not getattr(exc, "relogin_required", False):
+                        raise
+                    _TERMINALLY_REJECTED_CODEX_GRANTS.add(grant)
+                    # Terminal singleton refresh failure — CLI adoption already failed inside
+                    # _refresh_codex_auth_tokens. Before the error propagates and the gateway
+                    # swaps providers, try an eligible independent pool credential, skipping the
+                    # row mirroring this dead singleton (its token is equally expired). The
+                    # singleton itself is left for the next explicit login (#136151).
+                    # A survivor whose refresh fails leaves none, so the singleton rejection propagates.
+                    pooled = _pool_fallback(exclude_access_token=dead_access)
+                    if pooled is None:
+                        raise
+                    logger.warning("Codex singleton token refresh failed (%s) — resolving a healthy "
+                                   "credential_pool entry instead.", exc)
+                    return pooled
             access_token = _stripped(tokens.get("access_token"))
     return _codex_runtime_result(
         access_token, source="hermes-auth-store", last_refresh=data.get("last_refresh"))
@@ -758,6 +815,21 @@ def _codex_usage_probe_url(base_url: Optional[str]) -> str:
     return prefix + "/usage"
 
 
+def _record_codex_quota_exhausted(entry: Any) -> None:
+    """Pin a pool entry's cached probe verdict to "not restored" after a live quota 429 (#134327).
+
+    The 429 is first-hand and newer than any cached probe: a "restored" verdict cached minutes before the
+    account hit its cap (or a probe still in flight) would otherwise lift the fresh bench on the next selection.
+    """
+    from hermes_cli.auth import _codex_quota_probe_cache
+    token = _stripped(getattr(entry, "access_token", None))
+    if token and _is_codex_rate_limit_shaped(
+            getattr(entry, "last_error_code", None), getattr(entry, "last_error_reason", None),
+            getattr(entry, "last_error_message", None)):
+        with _codex_quota_probe_lock:
+            _codex_quota_probe_cache[_codex_quota_probe_cache_key(token)] = (time.monotonic(), False)
+
+
 def _probe_codex_quota_restored(
     access_token: Any, *, base_url: Optional[str] = None,
     min_interval_seconds: float = CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS) -> Optional[bool]:
@@ -779,7 +851,8 @@ def _probe_codex_quota_restored(
         if cached is not None and (now - cached[0]) < min_interval_seconds:
             return cached[1]
         # Reserve the slot immediately so concurrent selectors don't stampede the endpoint.
-        _codex_quota_probe_cache[cache_key] = (now, None)
+        reservation = (now, None)
+        _codex_quota_probe_cache[cache_key] = reservation
     result: Optional[bool] = None
     try:
         # Account/residency headers from the JWT (required for some account shapes).
@@ -811,6 +884,9 @@ def _probe_codex_quota_restored(
         logger.debug("Codex quota probe failed", exc_info=True)
         result = None
     with _codex_quota_probe_lock:
+        current = _codex_quota_probe_cache.get(cache_key)
+        if current is not reservation:  # a live 429 replaced the slot while this probe was in flight
+            return current[1] if current is not None else None
         _codex_quota_probe_cache[cache_key] = (now, result)
     return result
 
@@ -834,22 +910,30 @@ def _refresh_expired_codex_probe_token(
     until the interval has elapsed.
     """
     from hermes_cli.auth import _codex_quota_probe_cache
-    token, refresh = _stripped(access_token), _stripped(refresh_token)
-    if not token or not refresh or not _codex_access_token_is_expiring(token, 0):
+    if not _codex_probe_refresh_due(access_token, refresh_token, min_interval_seconds=min_interval_seconds):
         return None
-    cache_key = _codex_quota_probe_cache_key(token)
+    token, refresh = _stripped(access_token), _stripped(refresh_token)
     now = time.monotonic()
-    with _codex_quota_probe_lock:
-        cached = _codex_quota_probe_cache.get(cache_key)
-        if cached is not None and (now - cached[0]) < min_interval_seconds:
-            return None
     try:
         return refresh_codex_oauth_pure(token, refresh)
     except Exception:
         logger.debug("Codex pre-probe token refresh failed", exc_info=True)
         with _codex_quota_probe_lock:
-            _codex_quota_probe_cache[cache_key] = (now, None)
+            _codex_quota_probe_cache[_codex_quota_probe_cache_key(token)] = (now, None)
         return None
+
+
+def _codex_probe_refresh_due(
+    access_token: Any, refresh_token: Any, *,
+    min_interval_seconds: float = CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS) -> bool:
+    """Whether ``_refresh_expired_codex_probe_token`` would POST: an expired token with a grant, not throttled."""
+    from hermes_cli.auth import _codex_quota_probe_cache
+    token = _stripped(access_token)
+    if not token or not _stripped(refresh_token) or not _codex_access_token_is_expiring(token, 0):
+        return False
+    with _codex_quota_probe_lock:
+        cached = _codex_quota_probe_cache.get(_codex_quota_probe_cache_key(token))
+    return cached is None or (time.monotonic() - cached[0]) >= min_interval_seconds
 
 
 def _codex_pool_owner_store() -> Optional[Path]:
@@ -984,10 +1068,14 @@ def _pool_entries(auth_store: dict[str, Any], provider_id: str) -> Optional[list
     return entries if isinstance(entries, list) else None
 
 
-def _pool_codex_credential() -> tuple[str, str]:
+def _pool_codex_credential(exclude_access_tokens: Collection[str] = ()) -> tuple[str, str]:
     """``(access_token, row base_url)`` of the first pool entry with a non-empty access_token that is
     not in an exhaustion cooldown window, so the caller routes the token to the host that row belongs
     to; ``("", "")`` when none is usable.
+
+    ``exclude_access_tokens`` skips the entry mirroring a dead singleton (after a terminal singleton
+    refresh failure that row carries the same expired token, so returning it would replay the
+    failure instead of finding a healthy survivor, #136151) and rows whose refresh already failed.
 
     Fallback for ``resolve_codex_runtime_credentials`` when the singleton has no creds; reads
     through ``read_credential_pool`` so a profile inherits the global-root pool (#34143)."""
@@ -1000,7 +1088,11 @@ def _pool_codex_credential() -> tuple[str, str]:
             # raw reads as far-future here and as elapsed there, hiding a usable entry (#103349).
             reset_at = _parse_absolute_timestamp(entry.get("last_error_reset_at"))
             in_cooldown = reset_at is not None and reset_at > time.time()
-            if _nonempty_str(token) and not in_cooldown:
+            # A revoked (DEAD) row never serves a request: resolving it made model pickers list
+            # fallback models while a healthy row sat behind it (#140838).
+            if _nonempty_str(token) and not in_cooldown and entry.get("last_status") != "dead":
+                if token.strip() in exclude_access_tokens:
+                    continue
                 return token.strip(), _stripped(entry.get("base_url"))
     except Exception:
         logger.debug("Codex pool fallback lookup failed", exc_info=True)
