@@ -675,7 +675,9 @@ def resolve_codex_runtime_credentials(
             # read-only caller: the picker fingerprint resolves on every cache-only read.
             if not read_only and _probe_codex_pool_entry_quota_restored(pool_rate_limit):
                 logger.info("Codex quota restored upstream — clearing stale pool cooldown(s).")
-                clear_codex_pool_quota_cooldowns()
+                clear_codex_pool_quota_cooldowns(
+                    access_token=str(pool_rate_limit.get("access_token") or "").strip() or None,
+                )
                 pool_token, pool_base = _pool_codex_credential()
                 if pool_token:
                     return _codex_runtime_result(
@@ -711,8 +713,13 @@ def resolve_codex_runtime_credentials(
         access_token, source="hermes-auth-store", last_refresh=data.get("last_refresh"))
 
 
-def _is_codex_rate_limit_shaped(code: Any, reason: Any, message: Any) -> bool:
-    """True when persisted pool-entry error metadata describes a 429/quota stop."""
+def _is_codex_rate_limit_shaped(code: Any, reason: Any, message: Any, failure_reason: Any = None) -> bool:
+    """True when persisted pool-entry error metadata describes a 429/quota stop.
+
+    A row the classifier recorded as an auth failure never is, whatever the provider's text says:
+    the quota probe would pre-refresh it and POST the grant a capped 401 just refused to spend."""
+    if failure_reason in ("auth", "auth_permanent"):
+        return False
     reason_l, message_l = str(reason or "").lower(), str(message or "").lower()
     return (
         code == 429
@@ -724,7 +731,7 @@ def _entry_is_rate_limit_exhausted(entry: dict[str, Any]) -> bool:
     """Pool entry frozen by a 429/quota stop (as opposed to an auth failure)."""
     return entry.get("last_status") == "exhausted" and _is_codex_rate_limit_shaped(
         entry.get("last_error_code"), entry.get("last_error_reason"),
-        entry.get("last_error_message"))
+        entry.get("last_error_message"), entry.get("failure_reason"))
 
 
 # Throttle for the live Codex quota probe. It runs on the hot credential-selection path while the
@@ -845,23 +852,59 @@ def _refresh_expired_codex_probe_token(
         return None
 
 
+def _codex_pool_owner_store() -> Optional[Path]:
+    """Store that owns the openai-codex pool rows (None = the active profile's).
+
+    Same owner rule as ``persist_pool_entries``: a profile with no Codex rows of its own
+    borrows the global-root pool, so writes to those rows must land where they live."""
+    from agent.credential_pool import _borrowed_single_use_pool_root, _profile_owns_pool_provider
+    return None if _profile_owns_pool_provider("openai-codex") else _borrowed_single_use_pool_root()
+
+
+def _rotate_expired_codex_pool_entry(entry: dict[str, Any]) -> Optional[str]:
+    """Refresh an expired pool row's grant in the store that owns it; return the row's new token.
+
+    Owner lookup, re-read, single-use POST and write-back are one transaction. The active store's
+    lock pins ownership (a profile gaining Codex rows of its own writes under it), and the owner's
+    lock serialises peers holding the same grant. Resolving the owner after the POST could write
+    the rotated pair to a store that no longer holds the row. A row a peer already rotated is
+    adopted, never re-POSTed. None = nothing to refresh, or the refresh failed."""
+    from hermes_cli.auth import _auth_store_lock, _load_auth_store, _save_auth_store
+    grant = (_stripped(entry.get("access_token")), _stripped(entry.get("refresh_token")))
+    if not all(grant) or not _codex_access_token_is_expiring(grant[0], 0):
+        return None
+    lock_timeout = max(float(AUTH_LOCK_TIMEOUT_SECONDS), 25.0)  # outlive a peer's 20 s POST
+    fresh: Optional[dict[str, Any]] = None
+    try:
+        with _auth_store_lock(lock_timeout):
+            target = _codex_pool_owner_store()
+            with _auth_store_lock(lock_timeout, target_path=target):
+                auth_store = _load_auth_store(target)
+                disk_entry = next((row for row in _codex_pool_dicts(_pool_entries(auth_store, "openai-codex"))
+                                   if row.get("id") == entry.get("id")), None)
+                if disk_entry is None:
+                    return None
+                disk_grant = (_stripped(disk_entry.get("access_token")),
+                              _stripped(disk_entry.get("refresh_token")))
+                if disk_grant != grant:
+                    return disk_grant[0] or None  # a peer rotated it: newer than ours, and spent
+                fresh = _refresh_expired_codex_probe_token(*grant)
+                if fresh:
+                    disk_entry.update(fresh)
+                    _save_auth_store(auth_store, target_path=target)
+    except Exception:
+        logger.debug("Failed to rotate the expired Codex pool row", exc_info=True)
+    return fresh["access_token"] if fresh else None
+
+
 def _probe_codex_pool_entry_quota_restored(entry: dict[str, Any]) -> Optional[bool]:
     """``_probe_codex_quota_restored`` for a persisted pool entry, refreshing an expired token first."""
-    from hermes_cli.auth import _auth_store_lock, _load_auth_store, _save_auth_store
     token = _stripped(entry.get("access_token"))
-    fresh = _refresh_expired_codex_probe_token(token, entry.get("refresh_token"))
-    if fresh:
-        token = fresh["access_token"]
-        try:
-            with _auth_store_lock():
-                auth_store = _load_auth_store()
-                for disk_entry in _codex_pool_dicts(_pool_entries(auth_store, "openai-codex")):
-                    if disk_entry.get("id") == entry.get("id"):
-                        disk_entry.update(fresh)
-                        _save_auth_store(auth_store)
-                        break
-        except Exception:
-            logger.debug("Failed to persist refreshed Codex pool tokens", exc_info=True)
+    rotated = _rotate_expired_codex_pool_entry(entry)
+    if rotated:
+        # Keep the caller's metadata in sync with the persisted row: the scoped cooldown clear
+        # below must match the row's current token, not the stale one that entered here.
+        token = entry["access_token"] = rotated
     if not token:
         return None
     # The row keeps the canonical URL; a gateway key belongs to its route host (#121486).
@@ -874,16 +917,13 @@ def clear_codex_pool_quota_cooldowns(access_token: Optional[str] = None) -> int:
     Called after the upstream quota is KNOWN to be restored (a ``/usage reset`` redemption or a
     positive live probe) so auth.json stops freezing credentials behind a stale
     ``last_error_reset_at``. With *access_token* only the matching entry clears; otherwise every
-    rate-limited entry does (a redeemed banked reset restores the whole account; a still-exhausted
-    entry just re-freezes with fresh metadata on its next 429).
+    rate-limited entry does. Account-specific reset and probe callers must pass the token so an
+    unrelated exhausted pool entry cannot be reactivated.
     """
-    from agent.credential_pool import _borrowed_single_use_pool_root, _profile_owns_pool_provider
     from hermes_cli.auth import _auth_store_lock, _load_auth_store, _save_auth_store
     cleared = 0
     try:
-        # Same owner rule as ``persist_pool_entries``: a profile with no Codex rows of its own
-        # borrows the global-root pool, so the cooldown must clear where the rows actually live.
-        target = None if _profile_owns_pool_provider("openai-codex") else _borrowed_single_use_pool_root()
+        target = _codex_pool_owner_store()
         with _auth_store_lock(target_path=target):
             auth_store = _load_auth_store(target)
             for entry in _codex_pool_dicts(_pool_entries(auth_store, "openai-codex")):
@@ -910,8 +950,14 @@ def _codex_pool_rate_limit_status() -> Optional[dict[str, Any]]:
 
     Reads through ``read_credential_pool`` so a named profile with no Codex rows of its own sees
     the global-root pool (the per-provider fallback every other pool read uses)."""
+    return next(iter(_codex_pool_cooling_rows()), None)
+
+
+def _codex_pool_cooling_rows() -> list[dict[str, Any]]:
+    """Status metadata of every pool-only Codex credential in quota cooldown, in pool order."""
     from hermes_cli.auth import _nonempty_str, read_credential_pool
     from agent.credential_pool import _parse_absolute_timestamp
+    rows: list[dict[str, Any]] = []
     try:
         now = time.time()
         for entry in _codex_pool_dicts(read_credential_pool("openai-codex")):
@@ -920,15 +966,15 @@ def _codex_pool_rate_limit_status() -> Optional[dict[str, Any]]:
                 continue
             reset_at = _parse_absolute_timestamp(entry.get("last_error_reset_at"))
             if reset_at is None or reset_at > now:
-                return {
+                rows.append({
                     "label": entry.get("label"), "last_refresh": entry.get("last_refresh"),
                     "reset_at": reset_at, "reason": entry.get("last_error_reason"),
                     "message": entry.get("last_error_message"), "access_token": token.strip(),
                     "refresh_token": entry.get("refresh_token"), "id": entry.get("id"),
-                    "base_url": entry.get("base_url")}
+                    "base_url": entry.get("base_url")})
     except Exception:
         logger.debug("Codex pool rate-limit lookup failed", exc_info=True)
-    return None
+    return rows
 
 
 def _pool_entries(auth_store: dict[str, Any], provider_id: str) -> Optional[list[Any]]:
@@ -958,6 +1004,28 @@ def _pool_codex_credential() -> tuple[str, str]:
                 return token.strip(), _stripped(entry.get("base_url"))
     except Exception:
         logger.debug("Codex pool fallback lookup failed", exc_info=True)
+    return "", ""
+
+
+def resolve_codex_catalog_credentials() -> tuple[str, str]:
+    """``(access_token, base_url)`` for read-only model-catalog discovery; ``("", "")`` when none.
+
+    A usage-limit cooldown gates inference, not listing: the Codex ``/models`` endpoint still
+    answers for an exhausted account, so the picker must not fall back to a stale or hardcoded
+    catalog for the days a weekly limit can last. On the quota-exhausted error this returns the
+    cooling-down pool row's token, routed to that row's host (#121486). Never refreshes or writes.
+    """
+    from hermes_cli import auth  # call-time lookup: the facade name callers and tests patch
+    try:
+        creds = auth.resolve_codex_runtime_credentials(read_only=True)
+        return str(creds.get("api_key") or ""), str(creds.get("base_url") or "")
+    except AuthError as exc:
+        if exc.code != CODEX_RATE_LIMITED_CODE:
+            return "", ""
+    for row in _codex_pool_cooling_rows():  # an expired token cannot list; try the next row
+        token = str(row.get("access_token") or "")
+        if token and not _codex_access_token_is_expiring(token, 0):
+            return token, _codex_pool_route_base_url(_stripped(row.get("base_url")))
     return "", ""
 
 
