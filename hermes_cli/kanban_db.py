@@ -2017,16 +2017,31 @@ def _latest_event(
 
 def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     """``review`` when the newest lifecycle event carries a review
-    ``resume_status``/``retry_status``/``source_status``, else ``ready`` (legacy)."""
+    ``resume_status``/``retry_status``/``source_status``, ``terminal`` when the
+    card's newest lifecycle event says it is FINISHED, else ``ready`` (legacy).
+
+    ``terminal`` is the guard for the 2026-11-20 12:04 mass re-promotion: a
+    card whose newest lifecycle event is its own ``completed``/``closed``/
+    ``archived``/``status→done`` marker was finished work, not work parked in
+    a resumable phase. Without it a sweep promoted finished cards back into
+    the active set and re-ran acceptance on verified work (#t_55311241).
+    """
     row = conn.execute(
-        "SELECT payload FROM task_events "
+        "SELECT kind, payload FROM task_events "
         "WHERE task_id = ? AND kind IN ("
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
-        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited'"
+        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', "
+        "'completed', 'closed', 'archived'"
         ") ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
+    if row is not None and row["kind"] in ("completed", "closed", "archived"):
+        return "terminal"
     payload = _json_dict(_row_get(row, "payload"))
+    if _row_get(payload, "status") in ("done", "archived"):
+        # A ``status`` event that moved the card into a terminal column is
+        # the same story as a ``completed`` event: finished, not resumable.
+        return "terminal"
     for key in ("resume_status", "retry_status", "source_status"):
         if payload.get(key) == "review":
             return "review"
