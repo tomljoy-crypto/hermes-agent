@@ -166,3 +166,19 @@ def test_corrupt_args_repair_pops_persist_marker_on_stamped_dicts():
     assert stamped_result["content"].endswith("ok")
     assert _DB_PERSISTED_MARKER not in stamped_call
     assert _DB_PERSISTED_MARKER not in stamped_result
+
+
+def test_repair_tool_call_arguments_fixes_invalid_json_escapes():
+    import json
+    from agent.message_sanitization import _repair_tool_call_arguments
+
+    raw_hex = r'{"command":"tr -d \x27 \" \x27"}'
+    repaired_hex = _repair_tool_call_arguments(raw_hex, "terminal")
+    assert json.loads(repaired_hex) == {"command": "tr -d ' \" '"}
+
+    raw_sq_and_pipe = r'''{"command":"grep -E \"a\|b\" \'file\'"}'''
+    repaired_sq = _repair_tool_call_arguments(raw_sq_and_pipe, "terminal")
+    assert json.loads(repaired_sq) == {"command": 'grep -E "a\\|b" \'file\''}
+
+    # Unterminated string remains unrepairable.
+    assert _repair_tool_call_arguments(r'{"command":"tr -d \x27', "terminal") == "{}"

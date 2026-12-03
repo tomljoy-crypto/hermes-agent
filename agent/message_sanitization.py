@@ -157,17 +157,38 @@ def sanitize_outbound_kwargs(agent: Any, api_kwargs: dict) -> None:
         _sanitize_structure_non_ascii(api_kwargs)
 
 
+_VALID_JSON_SIMPLE_ESCAPES = frozenset(('"', "\\", "/", "b", "f", "n", "r", "t"))
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
 def _escape_invalid_chars_in_json_strings(raw: str) -> str:
     """Escape literal control chars (0x00-0x1F) inside JSON string values as ``\\uXXXX``
-    (for llama.cpp-style output mixing control chars with other malformations)."""
+    and repair invalid JSON escape sequences (``\\xHH``, ``\\'``, or stray ``\\``)."""
     out: list[str] = []
     in_string = False
     i = 0
     while i < len(raw):
         ch = raw[i]
         if in_string and ch == "\\" and i + 1 < len(raw):
-            out.append(raw[i:i + 2])
-            i += 2
+            nxt = raw[i + 1]
+            if nxt in _VALID_JSON_SIMPLE_ESCAPES:
+                out.append(raw[i:i + 2])
+                i += 2
+                continue
+            if nxt == "u" and i + 5 < len(raw) and all(c in _HEX_DIGITS for c in raw[i + 2:i + 6]):
+                out.append(raw[i:i + 6])
+                i += 6
+                continue
+            if nxt == "x" and i + 3 < len(raw) and all(c in _HEX_DIGITS for c in raw[i + 2:i + 4]):
+                out.append(f"\\u00{raw[i + 2:i + 4].lower()}")
+                i += 4
+                continue
+            if nxt == "'":
+                out.append("'")
+                i += 2
+                continue
+            out.append("\\\\")
+            i += 1
             continue
         if ch == '"':
             in_string = not in_string
