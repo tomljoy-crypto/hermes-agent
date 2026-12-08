@@ -1,6 +1,7 @@
 import type { TranslationOverrides } from './define-locale'
 import { zhHantDesktopCommands } from './zh-hant_desktop_commands'
 import { zhHantSessionCommands } from './zh-hant_session_commands'
+import { zhHantUpdateWait } from './zh-hant_update_wait'
 
 export const zhHantBoot = {
   boot: {
@@ -131,6 +132,8 @@ export const zhHantBoot = {
     versionDetailsClient: '本裝置',
     versionDetailsBackend: '已連線的後端',
     latestBodyBackend: '後端正在執行最新版本。',
+    latestBodyBackendTrack: (track: string) => `後端正在執行最新版本（${track}）。`,
+    latestBodyBackendAhead: (track: string) => `後端領先於最新發布版本（${track}）。`,
     allSetTitle: '已是最新版本',
     availableTitle: '有可用更新',
     availableBody: '新版 Hermes 已可安裝。',
@@ -138,6 +141,9 @@ export const zhHantBoot = {
     availableBodyBackend: '已連接的 Hermes 後端有新版本可安裝。',
     availableBodyNoChangelog: '已有新版本可用。此安裝方式無法顯示更新日誌。',
     updateNow: '立即更新',
+    restartToUpdate: '重新啟動以更新',
+    updateStagedReady: '更新已就緒 — 重新啟動即可套用',
+    updatePreparingBackground: '正在背景準備更新…',
     maybeLater: '稍後再說',
     moreChanges: count => `另有 ${count} 項變更。`,
     copyFullLog: '複製完整更新日誌',
@@ -186,6 +192,7 @@ export const zhHantBoot = {
     changeLogOther: '其他改進',
     changeLogFallbackLabel: '本次更新',
     changeLogFallbackItem: '改進與修復',
+    wait: zhHantUpdateWait,
     applyStatus: {
       preparing: '正在更新後端…',
       pulling: '後端更新中…',
